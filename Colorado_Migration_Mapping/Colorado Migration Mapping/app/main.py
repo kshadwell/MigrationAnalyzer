@@ -323,6 +323,25 @@ _cache = Cache(app.server, config={"CACHE_TYPE": "SimpleCache", "CACHE_DEFAULT_T
 # rehydrated from session_data/<project>/processed_data.parquet by _json_to_df,
 # but downstream keys (migtime, model_results) require re-running their step.
 _DF_CACHE: dict[str, pd.DataFrame] = {}
+# Dash serves callbacks on several threads, and the cached "processed" df is
+# one shared object. Writing a column to it (df["x"] = ...) while another
+# thread reads or copies it can leave that reader with a half-updated frame
+# (pandas raises IndexError "tuple index out of range" deep in its internals).
+# Hold this lock for any in-place column write to the cached df, and for
+# copies that must see a consistent frame.
+_PROCESSED_DF_LOCK = threading.RLock()
+
+
+def _ensure_datetime_ts(df: pd.DataFrame) -> None:
+    """Convert df['timestamp'] to datetime in place — but only if it isn't
+    already, so the shared cached df isn't rewritten on every callback."""
+    if "timestamp" not in df.columns or pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
+        return
+    with _PROCESSED_DF_LOCK:
+        if not pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+
+
 _MAP_CACHE: dict[str, dict] = {}  # animal_id -> cached map arrays
 # Track the bio-year start (month, day) the current _MAP_CACHE entries were
 # built with. When the UI changes the bio-year start, cache keys go stale and
@@ -1222,6 +1241,81 @@ def _pick_directory_native(start_dir: str | None = None) -> str | None:
     return result.stdout.decode("utf-8", errors="replace").strip().lstrip("﻿") or None
 
 
+# Windows "Open" file dialog for picking a single file. WinForms'
+# OpenFileDialog already shows the modern File Explorer-style dialog, so no C#
+# shim is needed. It's owned by the same kind of invisible TopMost form as the
+# folder picker so it opens ON TOP of the browser. Title, start folder,
+# preselected file name and filter come in through env vars to avoid quoting.
+_FILE_PICKER_PS = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.ShowInTaskbar = $false
+$owner.FormBorderStyle = 'None'
+$owner.Opacity = 0
+$owner.StartPosition = 'CenterScreen'
+$owner.Size = New-Object System.Drawing.Size(1, 1)
+$owner.Show()
+$owner.Activate()
+try {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = $env:MCM_PICKER_TITLE
+    $dlg.Filter = $env:MCM_PICKER_FILTER
+    $dlg.Multiselect = $false
+    $dlg.CheckFileExists = $true
+    $dlg.RestoreDirectory = $true
+    if ($env:MCM_PICKER_START -and (Test-Path -LiteralPath $env:MCM_PICKER_START -PathType Container)) {
+        $dlg.InitialDirectory = $env:MCM_PICKER_START
+    }
+    if ($env:MCM_PICKER_FILE) { $dlg.FileName = $env:MCM_PICKER_FILE }
+    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Out.Write($dlg.FileName)
+    }
+} finally {
+    $owner.Close()
+}
+'''
+
+
+def _pick_file_native(
+    title: str,
+    start_dir: str | None = None,
+    initial_file: str | None = None,
+    file_filter: str = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
+) -> str | None:
+    """Open Windows' File Explorer-style "Open" dialog. Returns the chosen
+    file's path, or None if the user cancelled (or the dialog couldn't open).
+
+    *start_dir* is the folder it opens in (ignored if missing); *initial_file*
+    is a file name pre-filled in the name box, so pressing Open accepts it."""
+    import base64
+    import logging as _logging
+    import subprocess
+    env = dict(os.environ)
+    env["MCM_PICKER_TITLE"] = title
+    env["MCM_PICKER_START"] = str(start_dir or "")
+    env["MCM_PICKER_FILE"] = str(initial_file or "")
+    env["MCM_PICKER_FILTER"] = file_filter
+    encoded = base64.b64encode(_FILE_PICKER_PS.encode("utf-16-le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", encoded],
+            capture_output=True, timeout=600, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        _logging.getLogger(__name__).warning("File picker failed to launch: %s", exc)
+        return None
+    if result.returncode != 0:
+        _logging.getLogger(__name__).warning(
+            "File picker error: %s",
+            result.stderr.decode("utf-8", errors="replace").strip()[:500],
+        )
+    return result.stdout.decode("utf-8", errors="replace").strip().lstrip("﻿") or None
+
+
 # ===========================================================================
 # Helper utilities
 # ===========================================================================
@@ -1242,6 +1336,10 @@ def _df_to_json(df: pd.DataFrame, cache_key: str = "latest") -> str:
     # only ever sees this tiny token. Previously this serialised the full
     # DataFrame into the dcc.Store, which OOM'd the browser tab on 100k+ row
     # herds (50–200 MB JSON payloads).
+    if cache_key == "processed" and _DF_CACHE.get(cache_key) is not df:
+        # A new processed df: make _seq_working_df re-derive id_bio_year for it
+        # (attrs survive df.copy(), so a stale marker could otherwise carry over).
+        df.attrs.pop("seq_wrr", None)
     _DF_CACHE[cache_key] = df
     payload = {"__cache_key": cache_key, "rows": int(len(df)), "cols": int(len(df.columns))}
     # The migtime table is edited IN PLACE by several Tab-2 callbacks (auto-detect
@@ -1272,6 +1370,7 @@ def _json_to_df(j: str, cache_key: str = "latest") -> pd.DataFrame:
         if cache_key == "processed":
             df = _load_processed_from_disk()
             if df is not None:
+                df.attrs.pop("seq_wrr", None)  # parquet can carry attrs over
                 _DF_CACHE[cache_key] = df
                 return df
         raise RuntimeError(
@@ -1434,7 +1533,7 @@ def _make_preview_table(df: pd.DataFrame, note: str | None = None) -> html.Div:
             "backgroundColor": "#2a2a2a",
             "color": "#f0f0f0",
             "border": "1px solid #444",
-            "fontSize": "12px",
+            "fontSize": "0.75rem",
             "padding": "4px 8px",
             "whiteSpace": "nowrap",
         },
@@ -1464,6 +1563,26 @@ def _load_user_guide() -> str:
     except FileNotFoundError:
         return "*User guide not found.*"
 
+# Text-size picker (top bar). Almost every text size in the app is in rem,
+# i.e. relative to the page's root font size, so setting <html> font-size
+# scales all of it at once — unlike browser zoom, fixed-width panels (sidebars,
+# map, charts) keep their size, so text wraps instead of being cut off. The
+# value is the root size in px (browser default 16 = the app's original look);
+# "Default" is a little bigger than that, and each +N step adds 1px (~6%).
+# Remembered per browser via the Select's localStorage persistence. The Tab 2
+# charts read the resulting scale from store-text-scale (see render_seq_panels).
+_TEXT_SIZE_OPTIONS = [
+    {"label": "Default", "value": "17"},
+    {"label": "+1", "value": "18"},
+    {"label": "+2", "value": "19"},
+    {"label": "+3", "value": "20"},
+    {"label": "+4", "value": "21"},
+    {"label": "+5", "value": "22"},
+    {"label": "+6", "value": "23"},
+]
+_TEXT_SIZE_DEFAULT = "17"
+_TEXT_SCALE_DEFAULT = int(_TEXT_SIZE_DEFAULT) / 16
+
 navbar = dbc.Navbar(
     dbc.Container(
         [
@@ -1483,6 +1602,27 @@ navbar = dbc.Navbar(
             ),
             html.Div(
                 [
+                    html.Div(
+                        [
+                            html.Label(
+                                "Text size",
+                                htmlFor="text-size-select",
+                                style={"color": "#B0B0B0", "fontSize": "0.85rem",
+                                       "margin": "0", "whiteSpace": "nowrap"},
+                            ),
+                            dbc.Select(
+                                id="text-size-select",
+                                options=_TEXT_SIZE_OPTIONS,
+                                value=_TEXT_SIZE_DEFAULT,
+                                persistence=True,
+                                persistence_type="local",
+                                size="sm",
+                                className="text-size-select",
+                                style={"width": "auto", "fontSize": "0.85rem"},
+                            ),
+                        ],
+                        style={"display": "flex", "alignItems": "center", "gap": "6px"},
+                    ),
                     html.Button(
                         "Check for Updates",
                         id="update-btn",
@@ -1497,7 +1637,9 @@ navbar = dbc.Navbar(
                         html.Img(
                             src=app.get_asset_url("bug_icon.png"),
                             alt="Report a bug",
-                            style={"height": "22px", "display": "block"},
+                            # rem, not px, so it grows with the Text size picker
+                            # (was a fixed 22px; 1.5rem ≈ 25px at Default).
+                            style={"height": "1.5rem", "display": "block"},
                         ),
                         id="feedback-btn",
                         title="Report a bug or send a recommendation",
@@ -2788,9 +2930,11 @@ tab2_layout = dbc.Container(
                                 ),
                                 _info_label(
                                     "",
-                                    "Load Previous Table loads in the most recently saved migtime "
-                                    "table in the working directory's Migtime_Exports folder "
-                                    "(<working directory>/ModelOutputs/Migtime_Exports). This "
+                                    "Load Previous Table opens a file window in the working "
+                                    "directory's Migtime_Exports folder "
+                                    "(<working directory>/ModelOutputs/Migtime_Exports) with the "
+                                    "most recently saved migtime table already selected. Click "
+                                    "Open to load it, or choose a different table. This "
                                     "is helpful when you are coming back to a previously created "
                                     "project to check on the status and update migrations. If you "
                                     "are working in a newly created project, this button can be "
@@ -2834,6 +2978,8 @@ tab2_layout = dbc.Container(
                                         dbc.Input(id="seq-num-sequences", type="number", value=4, min=1, max=8, size="sm", className="mb-2"),
                                         dbc.Label("Sequence Names", style={"fontSize": "0.85rem", "fontWeight": "bold"}),
                                         html.Div(id="seq-name-inputs"),
+                                        # Duplicate-name warning (check_seq_name_duplicates).
+                                        html.Div(id="seq-name-warning"),
                                     ]
                                 ),
                             ],
@@ -2885,6 +3031,90 @@ tab2_layout = dbc.Container(
                                             color="primary",
                                             size="sm",
                                             className="w-100 mb-1",
+                                        ),
+                                        # Auto-export options — hidden until the user's
+                                        # first manual export this session (export_migtime
+                                        # reveals it). Auto-export is OFF by default.
+                                        html.Div(
+                                            id="migtime-autoexport-wrap",
+                                            style={"display": "none"},
+                                            children=[
+                                                dbc.Button(
+                                                    "▸ Auto-export options",
+                                                    id="migtime-autoexport-toggle",
+                                                    color="link",
+                                                    size="sm",
+                                                    n_clicks=0,
+                                                    className="p-0 mt-1",
+                                                    style={"fontSize": "0.78rem", "color": "#7ecfff"},
+                                                ),
+                                                dbc.Collapse(
+                                                    id="migtime-autoexport-collapse",
+                                                    is_open=False,
+                                                    children=[
+                                                        dbc.Checkbox(
+                                                            id="migtime-autoexport-enable",
+                                                            value=False,
+                                                            label=(
+                                                                "Do you want the app to automatically export "
+                                                                "migtime tables while you are working in tab 2? "
+                                                                "(Default: No)"
+                                                            ),
+                                                            className="mt-1",
+                                                            style={"fontSize": "0.78rem"},
+                                                        ),
+                                                        dbc.Collapse(
+                                                            id="migtime-autoexport-interval-collapse",
+                                                            is_open=False,
+                                                            children=[
+                                                                dbc.Label(
+                                                                    "Specify auto-export interval time:",
+                                                                    className="mt-1 mb-1",
+                                                                    style={"fontSize": "0.78rem"},
+                                                                ),
+                                                                dbc.Row(
+                                                                    [
+                                                                        dbc.Col(
+                                                                            dbc.InputGroup(
+                                                                                [
+                                                                                    dbc.Input(
+                                                                                        id="migtime-autoexport-min",
+                                                                                        type="number", value=5,
+                                                                                        min=0, step=1,
+                                                                                    ),
+                                                                                    dbc.InputGroupText("min"),
+                                                                                ],
+                                                                                size="sm",
+                                                                            ),
+                                                                            width=6,
+                                                                        ),
+                                                                        dbc.Col(
+                                                                            dbc.InputGroup(
+                                                                                [
+                                                                                    dbc.Input(
+                                                                                        id="migtime-autoexport-sec",
+                                                                                        type="number", value=0,
+                                                                                        min=0, max=59, step=1,
+                                                                                    ),
+                                                                                    dbc.InputGroupText("sec"),
+                                                                                ],
+                                                                                size="sm",
+                                                                            ),
+                                                                            width=6,
+                                                                        ),
+                                                                    ],
+                                                                    className="g-2",
+                                                                ),
+                                                                html.Small(
+                                                                    id="migtime-autoexport-note",
+                                                                    className="text-muted d-block mt-1",
+                                                                    style={"fontSize": "0.7rem"},
+                                                                ),
+                                                            ],
+                                                        ),
+                                                    ],
+                                                ),
+                                            ],
                                         ),
                                         html.Div(id="migtime-status", className="mt-2 small"),
                                         html.Div(id="migtime-autosave-status", className="mt-1 small text-muted"),
@@ -3191,8 +3421,9 @@ tab2_layout = dbc.Container(
                                                         # animal's note at export (migtime + AnimalYearsRemoved).
                                                         html.Small(
                                                             "Note that animal-years that have no migrations identified "
-                                                            "(i.e., residents, nomads, and insufficient data) are removed "
-                                                            "from the migtime table and are instead documented in the "
+                                                            "(i.e., residents, nomads, and insufficient data) stay in the "
+                                                            "migtime table with their classification and notes, but are "
+                                                            "left out of the models. They are also documented in "
                                                             "AnimalYearsRemoved.csv.",
                                                             className="text-muted d-block",
                                                             style={"fontSize": "0.72rem", "lineHeight": "1.3"},
@@ -4081,6 +4312,23 @@ app.layout = dbc.Container(
         help_modal,
         update_modal,
         feedback_modal,
+        # Pops up when the user tries to leave an animal-year (Prev/Next,
+        # dropdown, or another tab) while its migrations overlap — see
+        # _guard_leave_animal and the guards below.
+        dbc.Modal(
+            [
+                dbc.ModalHeader(dbc.ModalTitle("⚠ Overlapping migrations"), close_button=True),
+                dbc.ModalBody(id="seq-overlap-modal-body"),
+                dbc.ModalFooter(
+                    dbc.Button("OK, I'll fix it", id="seq-overlap-modal-ok", color="primary", size="sm"),
+                ),
+            ],
+            id="seq-overlap-modal",
+            is_open=False,
+            centered=True,
+        ),
+        dcc.Store(id="store-current-animal", data=None),  # last animal-year the user was allowed onto (overlap guard)
+        dcc.Store(id="store-current-tab", data="tab-1"),  # last tab the user was allowed onto (overlap guard)
         # ---- Application state stores ----
         # Each dcc.Store is one slot of client-side state shared between
         # callbacks. Default storage_type is "memory" (lost on page reload);
@@ -4100,9 +4348,6 @@ app.layout = dbc.Container(
         dcc.Store(id="store-model-results"),     # token → _MODEL_CACHE           (regen by Tab 3 only)
         dcc.Store(id="store-config"),            # pipeline config from Process Data
         dcc.Store(id="store-animal-index", data=0),       # currently-selected animal-year index (Tab 2 nav)
-        dcc.Store(id="store-slider-date-min", data=None), # ISO date string mirrored into window._sliderDateMin
-                                                          # by a clientside callback so slider tooltip JS
-                                                          # (dayToDate in map_functions.js) can render dates
         dcc.Store(id="store-pop-outputs"),       # token → population output cache (Tab 4)
         dcc.Store(id="store-upload-path"),       # temp file path from upload (consumed by Process Data)
         dcc.Store(id="store-migtime-import-raw"), # raw text of an uploaded external migtime CSV (Tab 1 importer)
@@ -4122,11 +4367,13 @@ app.layout = dbc.Container(
         dcc.Store(id="_road_refresh_dummy"),      # throwaway output for the mig-year -> road-crossings refresh
         dcc.Store(id="store-road-crossings", data={}),    # animal_key -> {road: bool, highway: bool}
         dcc.Store(id="store-model-run-id", data=None),    # unique id when a background model run is active
+        dcc.Store(id="store-text-scale", data=_TEXT_SCALE_DEFAULT),  # text-size picker scale (1.0 = original), for the Tab 2 charts
         dcc.Interval(id="model-poll-interval", interval=3000, disabled=True),
-        # Periodic migtime autosave — see autosave_migtime_periodic below. All
-        # dbc.Tabs panes render at load (just hidden), so this ticks regardless
-        # of which tab is active.
-        dcc.Interval(id="migtime-autosave-interval", interval=180_000, n_intervals=0),
+        # Optional migtime auto-export — see autosave_migtime_periodic below.
+        # Off (disabled) until the user turns it on in Tab 2's Auto-export
+        # options; the interval comes from the min/sec boxes there. The tick
+        # only writes while Tab 2 is the active tab.
+        dcc.Interval(id="migtime-autosave-interval", interval=300_000, n_intervals=0, disabled=True),
         dbc.Tabs(
             id="main-tabs",
             active_tab="tab-1",
@@ -5937,7 +6184,14 @@ def render_seq_name_inputs(n, seq_names):
         rows.append(
             dbc.InputGroup(
                 [
-                    dbc.InputGroupText(f"Seq {i+1}", style={"fontSize": "0.8rem", "width": "55px"}),
+                    # Width in em (relative to its own text) instead of a fixed
+                    # 55px, so "Seq N" never runs into the box at large text
+                    # sizes; the right padding keeps a gap before the input.
+                    dbc.InputGroupText(
+                        f"Seq {i+1}",
+                        style={"fontSize": "0.8rem", "minWidth": "4.2em",
+                               "whiteSpace": "nowrap", "paddingRight": "0.6em"},
+                    ),
                     dbc.Input(
                         id={"type": "seq-name", "index": i},
                         value=_val(i),
@@ -5977,6 +6231,198 @@ def sync_seq_names(values):
     return [str(v).strip() if v else "" for v in (values or [])]
 
 
+# ---------------------------------------------------------------------------
+# Sequence validation (Tab 2)
+#   - Overlaps: migrations for the same animal-year must not overlap. A fix in
+#     the overlap would be modeled in both sequences. Nothing is shown while
+#     the user adjusts sliders; only when they try to leave the animal-year
+#     (Prev/Next, the dropdown, or another tab) does a dialog pop up, and the
+#     move is cancelled until the overlap is fixed.
+#   - Names: every sequence needs a unique name (extract_sequences keys results
+#     by name, so a duplicate silently drops the earlier slot from modeling).
+# ---------------------------------------------------------------------------
+
+def _seq_label(slot0: int, seq_names) -> str:
+    names = seq_names or []
+    if slot0 < len(names) and str(names[slot0]).strip():
+        return str(names[slot0]).strip()
+    return f"mig{slot0 + 1}"
+
+
+def _find_seq_overlaps(row, n_seqs: int) -> list[tuple[int, int, pd.Timestamp, pd.Timestamp]]:
+    """Pairs of migration slots (0-based) whose date windows overlap in one
+    migtime row. Only the first *n_seqs* slots (the ones shown in Tab 2) are
+    checked; empty slots are ignored. Windows that merely touch (one ends on
+    the day the next starts) are allowed — an end date is midnight at the
+    start of that day, so they share no fixes. Returns
+    [(slot_a, slot_b, overlap_start, overlap_end), ...]."""
+    blank = ("", "NaT", "nan", "None", "<NA>")
+    wins: list[tuple[int, pd.Timestamp, pd.Timestamp]] = []
+    for i in range(1, max(1, int(n_seqs)) + 1):
+        s, e = row.get(f"mig{i}_start"), row.get(f"mig{i}_end")
+        if s is None or e is None or pd.isna(s) or pd.isna(e):
+            continue
+        if str(s).strip() in blank or str(e).strip() in blank:
+            continue
+        try:
+            st, en = pd.Timestamp(s), pd.Timestamp(e)
+        except (ValueError, TypeError):
+            continue
+        if en > st:
+            wins.append((i - 1, st, en))
+    out = []
+    for a in range(len(wins)):
+        for b in range(a + 1, len(wins)):
+            ia, sa, ea = wins[a]
+            ib, sb, eb = wins[b]
+            lo, hi = max(sa, sb), min(ea, eb)
+            if lo < hi:
+                out.append((ia, ib, lo, hi))
+    return out
+
+
+def _seq_overlap_lines(migtime_json, animal, n_seqs, seq_names) -> list[str]:
+    """Human-readable overlap descriptions for one animal-year (empty list if
+    none, or if the table / animal isn't available)."""
+    if not migtime_json or not animal:
+        return []
+    try:
+        mt = _json_to_df(migtime_json, "migtime")
+        rows = mt.loc[mt["id_bio_year"] == animal]
+    except Exception:
+        return []
+    if rows.empty:
+        return []
+    try:
+        n = int(n_seqs or 4)
+    except (TypeError, ValueError):
+        n = 4
+    lines = []
+    for a, b, lo, hi in _find_seq_overlaps(rows.iloc[0], n):
+        days = (hi - lo) / pd.Timedelta(days=1)
+        days_txt = f"{days:g} day" + ("" if days == 1 else "s")
+        lines.append(
+            f"{_seq_label(a, seq_names)} and {_seq_label(b, seq_names)} overlap by "
+            f"{days_txt} ({lo:%m/%d} – {hi:%m/%d})."
+        )
+    return lines
+
+
+def _guard_leave_animal(migtime_json, animal, n_seqs, seq_names) -> bool:
+    """Called when the user tries to leave *animal* (Prev/Next, the animal
+    dropdown, or another tab). If its migrations overlap, pop up the overlap
+    dialog and return True (= block the move). Nothing is shown while the user
+    is just adjusting sliders — only on an attempt to move on."""
+    lines = _seq_overlap_lines(migtime_json, animal, n_seqs, seq_names)
+    if not lines:
+        return False
+    dash.set_props("seq-overlap-modal-body", {"children": [
+        html.P(f"Migrations for the same animal-year ({animal}) can't overlap:", className="mb-1"),
+        html.Ul([html.Li(t) for t in lines], className="mb-2"),
+        html.P(
+            "Adjust the sliders or dates so they don't overlap, then try again.",
+            className="mb-0 text-muted",
+        ),
+    ]})
+    dash.set_props("seq-overlap-modal", {"is_open": True})
+    return True
+
+
+@app.callback(
+    Output("seq-overlap-modal", "is_open", allow_duplicate=True),
+    Input("seq-overlap-modal-ok", "n_clicks"),
+    prevent_initial_call=True,
+)
+def close_seq_overlap_modal(n_clicks):
+    # Server-side on purpose: an inline clientside function is only registered
+    # on a full page load, so after a debug hot-reload it isn't defined yet
+    # ("dc[namespace][function_name] is not a function").
+    if not n_clicks:
+        raise PreventUpdate
+    return False
+
+
+@app.callback(
+    Output("seq-animal-dropdown", "value", allow_duplicate=True),
+    Output("store-current-animal", "data"),
+    Input("seq-animal-dropdown", "value"),
+    State("store-current-animal", "data"),
+    State("seq-animal-dropdown", "options"),
+    State("store-migtime-table", "data"),
+    State("seq-num-sequences", "value"),
+    State("store-seq-names", "data"),
+    prevent_initial_call=True,
+)
+def guard_animal_change(new_animal, current_animal, options, migtime_json, n_seqs, seq_names):
+    """Overlap guard for the animal dropdown (Prev/Next are checked in
+    navigate_animals before they change it). If the animal-year being left has
+    overlapping migrations, snap the dropdown back and show the dialog. Only
+    enforced while the old animal-year still exists in the dropdown, so a
+    reprocess / WRR change that replaces the list isn't blocked."""
+    if new_animal == current_animal:
+        raise PreventUpdate
+    still_listed = any(o.get("value") == current_animal for o in (options or []))
+    if current_animal and still_listed and _guard_leave_animal(
+            migtime_json, current_animal, n_seqs, seq_names):
+        return current_animal, dash.no_update
+    return dash.no_update, new_animal
+
+
+@app.callback(
+    Output("main-tabs", "active_tab", allow_duplicate=True),
+    Output("store-current-tab", "data"),
+    Input("main-tabs", "active_tab"),
+    State("store-current-tab", "data"),
+    State("store-current-animal", "data"),
+    State("store-migtime-table", "data"),
+    State("seq-num-sequences", "value"),
+    State("store-seq-names", "data"),
+    prevent_initial_call=True,
+)
+def guard_tab_change(new_tab, current_tab, animal, migtime_json, n_seqs, seq_names):
+    """Overlap guard for leaving Tab 2: if the current animal-year has
+    overlapping migrations, switch back to Tab 2 and show the dialog."""
+    if new_tab == current_tab:
+        raise PreventUpdate
+    if current_tab == "tab-2" and new_tab != "tab-2" and _guard_leave_animal(
+            migtime_json, animal, n_seqs, seq_names):
+        return "tab-2", dash.no_update
+    return dash.no_update, new_tab
+
+
+@app.callback(
+    Output("seq-name-warning", "children"),
+    Input("store-seq-names", "data"),
+    Input("seq-num-sequences", "value"),
+)
+def check_seq_name_duplicates(seq_names, n_seqs):
+    try:
+        n = int(n_seqs or 4)
+    except (TypeError, ValueError):
+        n = 4
+    by_name: dict[str, list[int]] = {}
+    shown: dict[str, str] = {}
+    for i in range(n):
+        lbl = _seq_label(i, seq_names)
+        key = lbl.casefold()
+        by_name.setdefault(key, []).append(i + 1)
+        shown.setdefault(key, lbl)
+    dups = [(shown[k], slots) for k, slots in by_name.items() if len(slots) > 1]
+    if not dups:
+        return None
+    parts = [
+        f"\"{name}\" is used for " + ", ".join(f"Seq {s}" for s in slots[:-1])
+        + f" and Seq {slots[-1]}."
+        for name, slots in dups
+    ]
+    return dbc.Alert(
+        [html.Strong("⚠ Each sequence must have a unique name. "), " ".join(parts)],
+        color="warning",
+        className="py-2 px-2 mt-1 mb-0",
+        style={"fontSize": "0.75rem"},
+    )
+
+
 def _seq_working_df(processed_json, bio_month, bio_day):
     """Load the processed DataFrame from cache and re-derive bio_year /
     id_bio_year from the UI's current bio-year (WRR) start. Shared by the Tab-2
@@ -5990,23 +6436,30 @@ def _seq_working_df(processed_json, bio_month, bio_day):
     NSD columns were last computed for, so this only reruns on a change (and
     once per freshly loaded df). Returns (df, nsd_col)."""
     df = _json_to_df(processed_json, "processed")
-    if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    if "timestamp" in df.columns and "animal_id" in df.columns:
-        ts_ = df["timestamp"]
-        month_ = ts_.dt.month.to_numpy(dtype=int)
-        day_ = ts_.dt.day.to_numpy(dtype=int)
-        year_ = ts_.dt.year.to_numpy(dtype=int)
-        before_start = (month_ < bio_month) | ((month_ == bio_month) & (day_ < bio_day))
-        bio_year_arr = np.where(before_start, year_ - 1, year_)
-        df["bio_year"] = bio_year_arr
-        df["id_bio_year"] = df["animal_id"].astype(str) + "_" + bio_year_arr.astype(str)
-        wrr = (int(bio_month), int(bio_day))
-        if df.attrs.get("nsd_wrr") != wrr and {"x", "y"}.issubset(df.columns):
-            calc_nsd(df, id_col="animal_id", date_col="timestamp",
-                     group_col="id_bio_year",
-                     n_ref_points=int(DEFAULT_CONFIG.get("n_ref_points", 20)))
-            df.attrs["nsd_wrr"] = wrr
+    wrr = (int(bio_month), int(bio_day))
+    # Edits the shared cached df in place, so it runs under the lock and only
+    # when the WRR date differs from the one it was last derived for
+    # (df.attrs["seq_wrr"]). Tab 2 fires several of these callbacks at once
+    # (charts, migtime writer, map); rewriting the columns on every call raced
+    # with the others' reads.
+    with _PROCESSED_DF_LOCK:
+        _ensure_datetime_ts(df)
+        if (df.attrs.get("seq_wrr") != wrr
+                and "timestamp" in df.columns and "animal_id" in df.columns):
+            ts_ = df["timestamp"]
+            month_ = ts_.dt.month.to_numpy(dtype=int)
+            day_ = ts_.dt.day.to_numpy(dtype=int)
+            year_ = ts_.dt.year.to_numpy(dtype=int)
+            before_start = (month_ < bio_month) | ((month_ == bio_month) & (day_ < bio_day))
+            bio_year_arr = np.where(before_start, year_ - 1, year_)
+            df["bio_year"] = bio_year_arr
+            df["id_bio_year"] = df["animal_id"].astype(str) + "_" + bio_year_arr.astype(str)
+            if df.attrs.get("nsd_wrr") != wrr and {"x", "y"}.issubset(df.columns):
+                calc_nsd(df, id_col="animal_id", date_col="timestamp",
+                         group_col="id_bio_year",
+                         n_ref_points=int(DEFAULT_CONFIG.get("n_ref_points", 20)))
+                df.attrs["nsd_wrr"] = wrr
+            df.attrs["seq_wrr"] = wrr
     nsd_col = "nsd_id_bio_year" if "nsd_id_bio_year" in df.columns else None
     if nsd_col is None:
         nsd_cols = [c for c in df.columns if c.startswith("nsd_")]
@@ -6183,6 +6636,20 @@ def _animal_attr_text(df: pd.DataFrame | None, selected_animal: str, config_json
     return f"Age = {attrs['age_class']}, Sex = {attrs['sex']}"
 
 
+# Tab 2 sequence sliders store absolute day numbers (days since this epoch)
+# rather than offsets from the bio-year start. The tooltip transform
+# (dayToDate in assets/map_functions.js) can then render any value as a date
+# with no extra state. The old offset scheme relied on a separately-synced
+# bio-year start in the browser that could lag behind when switching
+# animal-years, so after a leap year the labels read one day earlier than the
+# dates actually saved.
+_SLIDER_EPOCH = pd.Timestamp("1970-01-01")
+
+
+def _slider_day_to_iso(day) -> str:
+    return (_SLIDER_EPOCH + pd.Timedelta(days=int(day))).strftime("%Y-%m-%d")
+
+
 @app.callback(
     Output("nsd-plot", "figure"),
     Output("displacement-plot", "figure"),
@@ -6190,7 +6657,6 @@ def _animal_attr_text(df: pd.DataFrame | None, selected_animal: str, config_json
     Output("elevation-plot", "figure"),
     Output("seq-date-ranges", "children"),
     Output("seq-confidence", "children"),
-    Output("store-slider-date-min", "data"),
     Input("seq-animal-dropdown", "value"),
     Input("store-migtime-table", "data"),
     Input("store-seq-names", "data"),
@@ -6200,11 +6666,12 @@ def _animal_attr_text(df: pd.DataFrame | None, selected_animal: str, config_json
     # x-range the moment it changes, including when it's synced from Tab 1.
     Input("seq-bio-year-month", "value"),
     Input("seq-bio-year-day", "value"),
+    Input("store-text-scale", "data"),
     State("store-processed-data", "data"),
     State("store-config", "data"),
     prevent_initial_call=True,
 )
-def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_overlays, bio_month, bio_day, processed_json, config_json=None):
+def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_overlays, bio_month, bio_day, text_scale, processed_json, config_json=None):
     """Tab-2 RENDERER: rebuild the four plots + the slider cards from the
     migtime table, which is the single source of truth for which sequences
     exist for this animal.
@@ -6414,6 +6881,22 @@ def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_over
         legend={"orientation": "h"},
     )
 
+    # Text-size picker (top bar): scale chart text with the rest of the app.
+    # Titles, axis labels, ticks, legend and band labels all derive from
+    # layout.font.size (Plotly's default is 12); margins grow so the bigger
+    # title/labels aren't clipped.
+    try:
+        _ts = float(text_scale) if text_scale else _TEXT_SCALE_DEFAULT
+    except (TypeError, ValueError):
+        _ts = _TEXT_SCALE_DEFAULT
+    _ts = max(0.8, min(2.0, _ts))
+    for _fig in (nsd_fig, disp_fig, speed_fig, elev_fig):
+        m = _fig.layout.margin
+        _fig.update_layout(
+            font={"size": round(12 * _ts, 1)},
+            margin={"l": round(m.l * _ts), "r": m.r, "t": round(m.t * _ts), "b": round(m.b * _ts)},
+        )
+
     # Set x-axis range to bio-year window on all charts. Also stash the exact
     # bio-year range in layout.meta so the double-click toggle in
     # map_functions.js has an authoritative value to snap back to, instead of
@@ -6438,10 +6921,14 @@ def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_over
 
     n_seqs_int = int(n_seqs or 4)
     total_days = (date_max - date_min).days or 1
+    # Slider values are absolute day numbers (see _SLIDER_EPOCH) so the
+    # tooltip's dayToDate transform can turn a value into a date on its own.
+    slider_min = (date_min.normalize() - _SLIDER_EPOCH).days
+    slider_max = slider_min + total_days
     slider_marks = {}
     for tick in range(0, total_days + 1, max(1, total_days // 5)):
         d = date_min + pd.Timedelta(days=tick)
-        slider_marks[tick] = {
+        slider_marks[slider_min + tick] = {
             "label": d.strftime("%b %d"),
             "style": {"fontSize": "0.65rem", "color": "#FFFFFF", "whiteSpace": "nowrap"},
         }
@@ -6546,14 +7033,14 @@ def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_over
             win = active_by_slot[slot_idx]
             s_date = pd.Timestamp(win["start"]) if pd.notna(win["start"]) else date_min
             e_date = pd.Timestamp(win["end"]) if pd.notna(win["end"]) else date_min
-            start_day = max(0, (s_date.normalize() - date_min).days)
-            end_day = max(start_day + 1, (e_date.normalize() - date_min).days)
+            start_day = max(slider_min, (s_date.normalize() - _SLIDER_EPOCH).days)
+            end_day = max(start_day + 1, (e_date.normalize() - _SLIDER_EPOCH).days)
             s_date_str = str(s_date)[:10]
             e_date_str = str(e_date)[:10]
             meta_html = html.Small("  Defined", className="text-muted ms-2")
         else:
-            start_day = 0
-            end_day = 0
+            start_day = slider_min
+            end_day = slider_min
             s_date_str = ""
             e_date_str = ""
             meta_html = html.Small(
@@ -6584,8 +7071,8 @@ def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_over
                         html.Div(
                             dcc.RangeSlider(
                                 id={"type": "seq-range-slider", "index": slot_key},
-                                min=0,
-                                max=total_days,
+                                min=slider_min,
+                                max=slider_max,
                                 step=1,
                                 value=[start_day, end_day],
                                 marks=slider_marks,
@@ -6644,7 +7131,7 @@ def render_seq_panels(selected_animal, migtime_json, seq_names, n_seqs, nsd_over
             )
         )
 
-    return nsd_fig, disp_fig, speed_fig, elev_fig, date_range_children, confidence_text, date_min.isoformat()
+    return nsd_fig, disp_fig, speed_fig, elev_fig, date_range_children, confidence_text
 
 
 # ---------------------------------------------------------------------------
@@ -6680,18 +7167,40 @@ def _norm_animal(s) -> str:
     return "".join(out).rstrip("_")
 
 
-def _sniff_migtime_columns(raw_text: str):
+# Wildlife Tracker download names ↔ the names data_ingestion renames them to,
+# so a migtime file using either spelling matches the column chosen in Tab 1.
+_WT_ID_ALIASES = {
+    "trakaid": ("trakaid", "animaltrackerid"),
+    "animaltrackerid": ("animaltrackerid", "trakaid"),
+    "loclaid": ("loclaid", "animalidlocal"),
+    "animalidlocal": ("animalidlocal", "loclaid"),
+}
+
+
+def _sniff_migtime_columns(raw_text: str, preferred_id_col: str | None = None):
     """Peek at an uploaded migtime CSV. Returns
     (headers, guessed_animal_id_col, detected_bio_month, detected_bio_day).
-    Used to pre-populate the import UI before the user commits."""
+    Used to pre-populate the import UI before the user commits.
+
+    *preferred_id_col* is the animal-ID column chosen in Tab 1 (from
+    store-config); if the file has it (under its Wildlife Tracker or renamed
+    spelling) it's the default, so imported ids match the processed GPS ids."""
     df = pd.read_csv(io.StringIO(raw_text), nrows=5)
     headers = [str(c) for c in df.columns]
     norm = {_norm_hdr(h): h for h in headers}
 
-    # Guess the animal-id column. Prefer the WMI 'newUid'; otherwise the first
-    # header that looks like a uid/id but isn't the bio-year compound key.
+    # Guess the animal-id column: (1) the column used in Tab 1; (2) Tab 1's
+    # own default order (Wildlife Tracker tracker ID, then local ID); (3) our
+    # own exports' 'animal_id'; (4) the WMI 'newUid'; (5) the first header that
+    # looks like a uid/id but isn't the bio-year compound key.
     guess = None
-    for cand in ("newuid", "animalid", "uid", "aid", "id"):
+    candidates: list[str] = []
+    if preferred_id_col:
+        p = _norm_hdr(preferred_id_col)
+        candidates.extend(_WT_ID_ALIASES.get(p, (p,)))
+    candidates.extend(("trakaid", "animaltrackerid", "loclaid", "animalidlocal",
+                       "animalid", "newuid", "uid", "aid", "id"))
+    for cand in candidates:
         if cand in norm:
             guess = norm[cand]
             break
@@ -6867,6 +7376,11 @@ def _parse_external_migtime(
 
     notes_col = norm.get("notes")
     out["notes"] = df[notes_col].fillna("").astype(str) if notes_col is not None else ""
+    # Carry the movement classification through (our exports have it) so
+    # import_migtime can restore the Tab 2 radios.
+    class_col = norm.get("classification")
+    if class_col is not None:
+        out["classification"] = df[class_col].fillna("").astype(str).str.strip().str.lower()
     out["auto_detected"] = False
     out["reviewed"] = True
 
@@ -6984,17 +7498,19 @@ def clear_current_animal_sequences(n_clicks, migtime_json, selected_animal):
 @app.callback(
     Output({"type": "seq-range-slider", "index": dash.MATCH}, "value"),
     Input({"type": "btn-clear-seq", "index": dash.MATCH}, "n_clicks"),
+    State({"type": "seq-range-slider", "index": dash.MATCH}, "min"),
     prevent_initial_call=True,
 )
-def clear_single_sequence(n_clicks):
-    """Per-slot clear: snap the same-index slider to [0, 0]. The existing
+def clear_single_sequence(n_clicks, slider_min):
+    """Per-slot clear: collapse the same-index slider to [min, min]. The existing
     `slider_to_migtime` callback then writes blank mig{N}_start/_end into
     the current animal's migtime row, so we don't need to touch the store
     directly here — keeping this callback Output-MATCH-only is what lets
     Dash accept the pattern-matching wildcard."""
     if not n_clicks:
         raise PreventUpdate
-    return [0, 0]
+    lo = int(slider_min or 0)
+    return [lo, lo]
 
 
 # Every crossing phrase _crossing_phrase can emit — longest first, so stripping
@@ -7064,6 +7580,28 @@ def _compose_notes(user_note: str, crosses_road: bool, crosses_highway: bool) ->
     if not phrase:
         return note
     return f"{note} {phrase}".strip()
+
+
+def _notes_and_classes_from_table(table: pd.DataFrame) -> tuple[dict, dict]:
+    """Read per-animal-year notes + classification back out of an exported
+    migtime table (or AnimalYearsRemoved.csv). Returns (notes, classes), both
+    keyed by id_bio_year. The road/highway crossing phrase that export appends
+    is stripped (it's recomputed on the next export). A classification of
+    "unclassified"/blank maps to None, meaning "no classification"."""
+    notes: dict[str, str] = {}
+    classes: dict[str, str | None] = {}
+    if "id_bio_year" not in table.columns:
+        return notes, classes
+    keys = table["id_bio_year"].astype(str)
+    if "notes" in table.columns:
+        for k, v in zip(keys, table["notes"]):
+            txt = "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+            notes[k] = _compose_notes(txt, False, False)
+    if "classification" in table.columns:
+        for k, v in zip(keys, table["classification"]):
+            c = "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v).strip().lower()
+            classes[k] = c if c in _CLASSIFICATION_NOTE else None
+    return notes, classes
 
 
 def _fix_removal_note(is_problem: bool, is_mortality: bool,
@@ -7153,13 +7691,15 @@ def _build_migtime_export_df(
     _populate_migtime_notes(migtime, notes_store, road_store)
 
     # Animal-years classified Resident / Nomadic / Insufficient data are kept out
-    # of the analysis: excluded from the exported migtime table (so no migration
-    # sequences are built for them), flagged in-place in the processed data via a
-    # `classification` column, and archived (one row per animal-year) to
-    # AnimalYearsRemoved.csv. Per-fix problem/mortality removals from the animals
-    # that were KEPT go to Problems_Morts_Removed.csv/.shp.
+    # of the ANALYSIS, not out of the export: they stay in the exported migtime
+    # table (with their classification + notes, so the table is a complete
+    # record and reloads fully), while every model path drops them via
+    # _drop_removed_animal_years. They're also flagged in-place in the processed
+    # data via a `classification` column and archived (one row per animal-year)
+    # to AnimalYearsRemoved.csv. Per-fix problem/mortality removals from the
+    # animals that were KEPT go to Problems_Morts_Removed.csv/.shp.
     class_store = class_store or {}
-    migtime, removed_keys = _drop_removed_animal_years(migtime, class_store)
+    _kept, removed_keys = _drop_removed_animal_years(migtime, class_store)
 
     # classification (from the Tab 2 radios, or "unclassified") and reviewed =
     # "has a classification OR at least one sequence". `reviewed` used to be a
@@ -7403,6 +7943,15 @@ def export_migtime(n_clicks, migtime_json, workdir_path, notes_store, road_store
                 f"insufficient data) from the analysis — see AnimalYearsRemoved.csv."
             )
 
+    # A manual export counts as the latest save, so auto-export doesn't write
+    # an identical copy on its next tick.
+    global _LAST_MIGTIME_AUTOSAVE_REV
+    try:
+        _LAST_MIGTIME_AUTOSAVE_REV = json.loads(migtime_json).get("rev")
+    except Exception:
+        pass
+    # First successful export reveals the (default-off) auto-export options.
+    dash.set_props("migtime-autoexport-wrap", {"style": {}})
     return _ok_alert(
         f"Saved to Migtime_Exports/{out_path.name} ({len(migtime)} rows).{rn_msg}"
         f" Flags saving in background."
@@ -7428,24 +7977,30 @@ _LAST_MIGTIME_AUTOSAVE_REV: int | None = None
     State("seq-bio-year-month", "value"),
     State("seq-bio-year-day", "value"),
     State("store-config", "data"),
+    State("main-tabs", "active_tab"),
     prevent_initial_call=True,
 )
 def autosave_migtime_periodic(
     n_intervals, migtime_json, workdir_path, notes_store, road_store,
     processed_json, class_store, seq_names, bio_month, bio_day, config_json,
+    active_tab=None,
 ):
-    """Every few minutes, quietly re-save the migtime table so sequence edits,
-    notes, and classifications aren't lost if the app is closed or crashes
-    without the user clicking Export Migtime Table. Writes the SAME CSV format
-    and naming pattern as a manual export (Migtime_Exports/migtime_<stamp>.csv),
-    so Load Previous Table picks up an autosave exactly like any other save.
+    """Optional auto-export (off by default; turned on, with its interval, in
+    Tab 2's Auto-export options). Re-saves the migtime table so sequence
+    edits, notes, and classifications aren't lost if the app is closed or
+    crashes without the user clicking Export Migtime Table. Writes the SAME
+    CSV format and naming pattern as a manual export
+    (Migtime_Exports/migtime_<stamp>.csv), so Load Previous Table picks up an
+    auto-export exactly like any other save.
 
-    Only writes when the table has actually changed since the last autosave
-    (tracked via the store's "rev" token — see _df_to_json) — a no-op tick
-    every 3 minutes otherwise. Skips entirely if there's no migtime table yet
+    Only writes while Tab 2 is the active tab, and only when the table has
+    actually changed since the last save (tracked via the store's "rev"
+    token — see _df_to_json). Skips entirely if there's no migtime table yet
     or no working directory is set (nowhere to write to).
     """
     global _LAST_MIGTIME_AUTOSAVE_REV
+    if active_tab != "tab-2":
+        raise PreventUpdate
     if not migtime_json:
         raise PreventUpdate
     exports_dir = _migtime_exports_dir(workdir_path)
@@ -7473,12 +8028,63 @@ def autosave_migtime_periodic(
         # Best-effort — a failed autosave shouldn't interrupt the user's
         # session. They still have the manual Export button.
         _log_action("MIGTIME_AUTOSAVE_FAILED", error=str(exc))
-        return html.Small(f"Autosave failed: {exc}", className="text-warning")
+        return html.Small(f"Auto-export failed: {exc}", className="text-warning")
 
     _LAST_MIGTIME_AUTOSAVE_REV = rev
     _log_action("MIGTIME_AUTOSAVE", path=str(out_path), rows=len(migtime))
     ts = _dt.datetime.now().strftime("%H:%M:%S")
-    return html.Small(f"Autosaved {ts} — Migtime_Exports/{out_path.name}", className="text-muted")
+    return html.Small(f"Auto-exported {ts} — Migtime_Exports/{out_path.name}", className="text-muted")
+
+
+# Auto-export options (Tab 2, under Export Migtime Table). The arrow toggles
+# the options open/closed; the checkbox reveals the min/sec boxes; together
+# they enable and time the migtime-autosave-interval.
+_MIGTIME_AUTOEXPORT_MIN_SECONDS = 5
+
+app.clientside_callback(
+    """
+    function(n, is_open) {
+        var open = !is_open;
+        return [open, (open ? '▾' : '▸') + ' Auto-export options'];
+    }
+    """,
+    Output("migtime-autoexport-collapse", "is_open"),
+    Output("migtime-autoexport-toggle", "children"),
+    Input("migtime-autoexport-toggle", "n_clicks"),
+    State("migtime-autoexport-collapse", "is_open"),
+    prevent_initial_call=True,
+)
+
+
+@app.callback(
+    Output("migtime-autoexport-interval-collapse", "is_open"),
+    Output("migtime-autosave-interval", "disabled"),
+    Output("migtime-autosave-interval", "interval"),
+    Output("migtime-autoexport-note", "children"),
+    Input("migtime-autoexport-enable", "value"),
+    Input("migtime-autoexport-min", "value"),
+    Input("migtime-autoexport-sec", "value"),
+)
+def configure_migtime_autoexport(enabled, minutes, seconds):
+    def _num(v):
+        try:
+            return max(0, int(float(v)))
+        except (TypeError, ValueError):
+            return 0
+    total = _num(minutes) * 60 + _num(seconds)
+    note = ""
+    if total < _MIGTIME_AUTOEXPORT_MIN_SECONDS:
+        total = _MIGTIME_AUTOEXPORT_MIN_SECONDS
+        note = f"Minimum is {_MIGTIME_AUTOEXPORT_MIN_SECONDS} seconds — using that. "
+    if not enabled:
+        return False, True, total * 1000, ""
+    m, s = divmod(total, 60)
+    when = f"{m} min {s} sec" if m else f"{s} sec"
+    note += (
+        f"Exporting every {when} while you're on Tab 2, only when the table has "
+        f"changed. Each export is a new file in Migtime_Exports."
+    )
+    return True, False, total * 1000, note
 
 
 @app.callback(
@@ -7487,27 +8093,53 @@ def autosave_migtime_periodic(
     Output("store-seq-names", "data", allow_duplicate=True),
     Output("seq-bio-year-month", "value", allow_duplicate=True),
     Output("seq-bio-year-day", "value", allow_duplicate=True),
+    Output("store-animal-notes", "data", allow_duplicate=True),
+    Output("store-animal-classification", "data", allow_duplicate=True),
     Input("btn-load-migtime", "n_clicks"),
     State("store-workdir", "data"),
+    State("store-animal-notes", "data"),
+    State("store-animal-classification", "data"),
     prevent_initial_call=True,
 )
-def load_previous_migtime(n_clicks, workdir_path):
+def load_previous_migtime(n_clicks, workdir_path, notes_store=None, class_store=None):
+    """Open a Windows file dialog so the user picks which saved migtime table
+    to load. It opens in the project's Migtime_Exports folder with the newest
+    table pre-selected, so pressing Open loads the latest one (the old
+    one-click behaviour). Any other folder can be browsed to."""
     _nu = dash.no_update
+    if not n_clicks:
+        raise PreventUpdate
     exports_dir = _migtime_exports_dir(workdir_path)
+    start_dir: str | None = None
+    newest_name: str | None = None
     if exports_dir is None:
-        return _nu, _err_alert("Set a working directory in Tab 1 first."), _nu, _nu, _nu
-    if not exports_dir.exists():
-        return _nu, _err_alert("No migtime tables have been created for this project yet."), _nu, _nu, _nu
+        return _nu, _err_alert("Set a working directory in Tab 1 first."), _nu, _nu, _nu, _nu, _nu
+    # Always open in the project's migtime tables folder — create it if this
+    # project hasn't exported/autosaved one yet.
+    try:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if exports_dir.is_dir():
+        start_dir = str(exports_dir)
+        csvs = sorted(exports_dir.glob("migtime_*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if csvs:
+            newest_name = csvs[0].name
 
-    csvs = sorted(exports_dir.glob("migtime_*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not csvs:
-        return _nu, _err_alert("No migtime tables have been created for this project yet."), _nu, _nu, _nu
-
-    latest = csvs[0]
+    chosen = _pick_file_native(
+        "Choose a migtime table to load",
+        start_dir=start_dir,
+        initial_file=newest_name,
+    )
+    if not chosen:
+        raise PreventUpdate  # cancelled: leave the current table alone
+    latest = Path(chosen)
+    if not latest.is_file():
+        return _nu, _err_alert(f"File not found: {latest}"), _nu, _nu, _nu, _nu, _nu
     try:
         migtime = pd.read_csv(latest)
     except Exception as exc:
-        return _nu, _err_alert(f"Could not read {latest.name}: {exc}"), _nu, _nu, _nu
+        return _nu, _err_alert(f"Could not read {latest.name}: {exc}"), _nu, _nu, _nu, _nu, _nu
 
     # Restore the WRR date the table was built on (older exports lack it).
     wrr_month: Any = _nu
@@ -7554,10 +8186,60 @@ def load_previous_migtime(n_clicks, workdir_path):
     for col in migtime.columns:
         if col.endswith("_start") or col.endswith("_end"):
             migtime[col] = pd.to_datetime(migtime[col], errors="coerce").astype(str)
-    _log_action("MIGTIME_LOAD", path=str(latest), rows=len(migtime))
+
+    # Restore the Notes box text and the classification radios. Export writes
+    # them into the table's notes / classification columns, but the app keeps
+    # them in store-animal-notes / store-animal-classification (+ the project's
+    # animal_notes.json / animal_classifications.json), which don't travel with
+    # the CSV. Without this, a table loaded on another machine or in a new
+    # project showed empty Notes boxes — and the next export wrote empty notes.
+    # The loaded table's values win for the animal-years it contains.
+    notes_out = dict(notes_store or {})
+    classes_out = dict(class_store or {})
+    tbl_notes, tbl_classes = _notes_and_classes_from_table(migtime)
+    notes_out.update(tbl_notes)
+    for k, c in tbl_classes.items():
+        if c:
+            classes_out[k] = c
+        else:
+            classes_out.pop(k, None)
+    # Resident / Nomadic / Insufficient animal-years aren't in the migtime
+    # export — they're archived in AnimalYearsRemoved.csv. If that file is
+    # alongside the table (same folder, or the project's RemovedPoints folder),
+    # use it to fill in animal-years that have no note / classification yet.
+    n_removed_restored = 0
+    for ay_path in (latest.parent / "AnimalYearsRemoved.csv",
+                    latest.parent.parent / "RemovedPoints" / "AnimalYearsRemoved.csv"):
+        if not ay_path.is_file():
+            continue
+        try:
+            ay_notes, ay_classes = _notes_and_classes_from_table(pd.read_csv(ay_path))
+        except Exception:
+            break
+        for k, c in ay_classes.items():
+            if k in tbl_classes or not c or classes_out.get(k):
+                continue
+            classes_out[k] = c
+            if not notes_out.get(k) and ay_notes.get(k):
+                notes_out[k] = ay_notes[k]
+            n_removed_restored += 1
+        break
+    n_notes = sum(1 for v in tbl_notes.values() if v)
+    try:
+        _save_notes(notes_out)
+        _save_classifications(classes_out)
+    except Exception as exc:
+        _log_action("MIGTIME_LOAD_NOTES_SAVE_FAILED", error=str(exc))
+
+    _log_action("MIGTIME_LOAD", path=str(latest), rows=len(migtime),
+                notes=n_notes, removed_restored=n_removed_restored)
+    extra = f" Restored notes for {n_notes} animal-year(s)." if n_notes else ""
+    if n_removed_restored:
+        extra += (f" Restored {n_removed_restored} removed animal-year classification(s) "
+                  f"from AnimalYearsRemoved.csv.")
     return _df_to_json(migtime, "migtime"), _ok_alert(
-        f"Loaded {latest.name} ({len(migtime)} rows)."
-    ), seq_names_out, wrr_month, wrr_day
+        f"Loaded {latest.name} ({len(migtime)} rows).{extra}"
+    ), seq_names_out, wrr_month, wrr_day, notes_out, classes_out
 
 
 # ---------------------------------------------------------------------------
@@ -7580,9 +8262,10 @@ def load_previous_migtime(n_clicks, workdir_path):
     State("upload-migtime", "filename"),
     State("migtime-import-bio-month", "value"),
     State("migtime-import-bio-day", "value"),
+    State("store-config", "data"),
     prevent_initial_call=True,
 )
-def handle_migtime_upload(contents, filename, cur_month, cur_day):
+def handle_migtime_upload(contents, filename, cur_month, cur_day, config_json=None):
     """Read an uploaded migtime CSV into a store + pre-fill the import controls
     (Animal-ID column guess and the bio-year start, if the file carries it).
     No mapping happens yet — that waits for the Import button."""
@@ -7594,8 +8277,14 @@ def handle_migtime_upload(contents, filename, cur_month, cur_day):
         raw = base64.b64decode(b64).decode("utf-8-sig", errors="replace")
     except Exception as exc:
         return None, "", [], None, dash.no_update, dash.no_update, _err_alert(f"Could not read file: {exc}")
+    preferred_id_col = None
     try:
-        headers, guess, month, day = _sniff_migtime_columns(raw)
+        cfg = json.loads(config_json) if isinstance(config_json, str) else (config_json or {})
+        preferred_id_col = cfg.get("animal_id_col") or None
+    except Exception:
+        preferred_id_col = None
+    try:
+        headers, guess, month, day = _sniff_migtime_columns(raw, preferred_id_col)
     except Exception as exc:
         return None, str(filename), [], None, dash.no_update, dash.no_update, _err_alert(f"Could not parse CSV: {exc}")
 
@@ -7621,6 +8310,7 @@ def handle_migtime_upload(contents, filename, cur_month, cur_day):
     Output("seq-bio-year-month", "value", allow_duplicate=True),
     Output("seq-bio-year-day", "value", allow_duplicate=True),
     Output("migtime-import-status", "children", allow_duplicate=True),
+    Output("store-animal-classification", "data", allow_duplicate=True),
     Input("btn-import-migtime", "n_clicks"),
     State("store-migtime-import-raw", "data"),
     State("migtime-import-animalid-col", "value"),
@@ -7628,18 +8318,20 @@ def handle_migtime_upload(contents, filename, cur_month, cur_day):
     State("migtime-import-bio-day", "value"),
     State("store-animal-notes", "data"),
     State("store-processed-data", "data"),
+    State("store-animal-classification", "data"),
     prevent_initial_call=True,
 )
-def import_migtime(n_clicks, raw, animal_col, bio_month, bio_day, notes_store, processed_json):
+def import_migtime(n_clicks, raw, animal_col, bio_month, bio_day, notes_store, processed_json, class_store=None):
     """Map the uploaded migtime CSV onto our internal schema and load it into
     store-migtime-table. Snaps the file's animal ids onto the loaded GPS data's
     ids (so hyphen/underscore differences don't break the join), syncs the
-    Tab-2 bio-year start, and merges the file's notes into store-animal-notes."""
+    Tab-2 bio-year start, and merges the file's notes and classifications into
+    store-animal-notes / store-animal-classification."""
     nu = dash.no_update
     if not raw:
-        return nu, nu, nu, nu, _err_alert("Upload a migtime CSV first.")
+        return nu, nu, nu, nu, _err_alert("Upload a migtime CSV first."), nu
     if not animal_col:
-        return nu, nu, nu, nu, _err_alert("Choose which column holds the Animal ID.")
+        return nu, nu, nu, nu, _err_alert("Choose which column holds the Animal ID."), nu
 
     # Pull the actual animal ids out of the loaded GPS data so we can snap the
     # file's ids onto them (handles hyphen-vs-underscore, etc.).
@@ -7659,16 +8351,34 @@ def import_migtime(n_clicks, raw, animal_col, bio_month, bio_day, notes_store, p
             raw, animal_col, bio_month, bio_day, processed_animal_ids
         )
     except Exception as exc:
-        return nu, nu, nu, nu, _err_alert(f"Import failed: {exc}")
+        return nu, nu, nu, nu, _err_alert(f"Import failed: {exc}"), nu
 
     if migtime.empty:
-        return nu, nu, nu, nu, _err_alert("No rows found in the file.")
+        return nu, nu, nu, nu, _err_alert("No rows found in the file."), nu
 
     # Merge the file's notes into the per-animal notes store (keyed by the
-    # reconstructed id_bio_year) so they surface in Tab 2 and on export.
+    # reconstructed id_bio_year) so they surface in Tab 2 and on export. The
+    # road/highway phrase our export appends is stripped (recomputed on export).
     notes_store = dict(notes_store or {})
-    notes_store.update(notes_dict)
+    notes_store.update({k: _compose_notes(v, False, False) for k, v in notes_dict.items()})
     _save_notes(notes_store)
+
+    # Same for the classification radios (our exports carry a classification
+    # column). The file's value wins for the animal-years it contains;
+    # "unclassified"/blank clears it. Rows without a usable key are skipped.
+    class_store = dict(class_store or {})
+    n_classified = 0
+    if "classification" in migtime.columns:
+        _, file_classes = _notes_and_classes_from_table(migtime)
+        for k, c in file_classes.items():
+            if k.endswith("_"):
+                continue
+            if c:
+                class_store[k] = c
+                n_classified += 1
+            else:
+                class_store.pop(k, None)
+        _save_classifications(class_store)
 
     _log_action(
         "MIGTIME_IMPORT", rows=n_rows, with_sequences=n_seq,
@@ -7692,10 +8402,12 @@ def import_migtime(n_clicks, raw, animal_col, bio_month, bio_day, notes_store, p
 
     msg_fn = _ok_alert if (processed_animal_ids is None or n_match > 0) else _err_alert
     msg = msg_fn(
-        f"Imported {n_rows} animal-year row(s) — {n_seq} with migration sequences. "
-        f"Mig-year start set to {bio_month}/{bio_day}.{match_note} Open Tab 2 to review."
+        f"Imported {n_rows} animal-year row(s) — {n_seq} with migration sequences"
+        + (f", {n_classified} with a classification" if n_classified else "")
+        + f". Mig-year start set to {bio_month}/{bio_day}.{match_note} Open Tab 2 to review."
     )
-    return _df_to_json(migtime, "migtime"), notes_store, bio_month, bio_day, msg
+    return (_df_to_json(migtime, "migtime"), notes_store, bio_month, bio_day, msg,
+            class_store if "classification" in migtime.columns else nu)
 
 
 @app.callback(
@@ -7706,11 +8418,19 @@ def import_migtime(n_clicks, raw, animal_col, bio_month, bio_day, notes_store, p
     Input("btn-next-animal", "n_clicks"),
     State("seq-animal-dropdown", "options"),
     State("seq-animal-dropdown", "value"),
+    State("store-migtime-table", "data"),
+    State("seq-num-sequences", "value"),
+    State("store-seq-names", "data"),
     prevent_initial_call=True,
 )
-def navigate_animals(prev_clicks, next_clicks, options, current_value):
+def navigate_animals(prev_clicks, next_clicks, options, current_value,
+                     migtime_json=None, n_seqs=None, seq_names=None):
     if not options:
         raise PreventUpdate
+    # Don't move on while this animal-year's migrations overlap — show the
+    # overlap dialog instead (see _guard_leave_animal).
+    if _guard_leave_animal(migtime_json, current_value, n_seqs, seq_names):
+        return dash.no_update, dash.no_update, dash.no_update
 
     values = [o["value"] for o in options]
     try:
@@ -7750,16 +8470,12 @@ def navigate_animals(prev_clicks, next_clicks, options, current_value):
     Output({"type": "seq-start", "index": dash.MATCH}, "value"),
     Output({"type": "seq-end", "index": dash.MATCH}, "value"),
     Input({"type": "seq-range-slider", "index": dash.MATCH}, "value"),
-    State("store-slider-date-min", "data"),
     prevent_initial_call=True,
 )
-def slider_to_dates(slider_val, date_min_iso):
-    if not slider_val or not date_min_iso:
+def slider_to_dates(slider_val):
+    if not slider_val:
         raise PreventUpdate
-    date_min = pd.Timestamp(date_min_iso)
-    start = (date_min + pd.Timedelta(days=slider_val[0])).strftime("%Y-%m-%d")
-    end = (date_min + pd.Timedelta(days=slider_val[1])).strftime("%Y-%m-%d")
-    return start, end
+    return _slider_day_to_iso(slider_val[0]), _slider_day_to_iso(slider_val[1])
 
 
 @app.callback(
@@ -7768,10 +8484,9 @@ def slider_to_dates(slider_val, date_min_iso):
     State({"type": "seq-range-slider", "index": dash.ALL}, "id"),
     State("seq-animal-dropdown", "value"),
     State("store-migtime-table", "data"),
-    State("store-slider-date-min", "data"),
     prevent_initial_call=True,
 )
-def slider_to_migtime(slider_values, slider_ids, selected_animal, migtime_json, date_min_iso):
+def slider_to_migtime(slider_values, slider_ids, selected_animal, migtime_json):
     """Push slider value changes for the current animal into the migtime store
     so the map repaints live as the user drags either handle — or the middle —
     of any sequence slider. Empty slots (start == end) write blank dates.
@@ -7780,7 +8495,7 @@ def slider_to_migtime(slider_values, slider_ids, selected_animal, migtime_json, 
     a singleton store, so this callback receives every slider's value and id
     and uses ctx.triggered_id to figure out which one actually changed.
     """
-    if not selected_animal or not date_min_iso or not migtime_json:
+    if not selected_animal or not migtime_json:
         raise PreventUpdate
     triggered = ctx.triggered_id
     if not isinstance(triggered, dict):
@@ -7803,12 +8518,11 @@ def slider_to_migtime(slider_values, slider_ids, selected_animal, migtime_json, 
     if not (1 <= slot <= 8):
         raise PreventUpdate
 
-    date_min = pd.Timestamp(date_min_iso)
     if int(slider_val[0]) == int(slider_val[1]):
         start, end = "", ""
     else:
-        start = (date_min + pd.Timedelta(days=int(slider_val[0]))).strftime("%Y-%m-%d")
-        end = (date_min + pd.Timedelta(days=int(slider_val[1]))).strftime("%Y-%m-%d")
+        start = _slider_day_to_iso(slider_val[0])
+        end = _slider_day_to_iso(slider_val[1])
 
     migtime = _json_to_df(migtime_json, "migtime")
     if "id_bio_year" not in migtime.columns:
@@ -8132,7 +8846,10 @@ def update_seq_map(selected_animal, migtime_json, processed_json, notes_store, c
             raise PreventUpdate
         df = _json_to_df(processed_json, "processed")
         if "timestamp" in df.columns and "animal_id" in df.columns:
-            df = df.copy()
+            # Copy under the lock so another Tab 2 callback can't be mid-way
+            # through writing a column to the shared df (see _PROCESSED_DF_LOCK).
+            with _PROCESSED_DF_LOCK:
+                df = df.copy()
             df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
             month_ = df["timestamp"].dt.month.to_numpy(dtype=int)
             day_ = df["timestamp"].dt.day.to_numpy(dtype=int)
@@ -8469,7 +9186,7 @@ def _apply_flag_to_selection(
         return None, None, _err_alert("Processed data is missing animal_id / timestamp columns.")
 
     # Normalise the timestamp column to ensure consistent string matching.
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    _ensure_datetime_ts(df)
     ts_strings = df["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
     selection_set = set(str(s) for s in selection)
     mask = (df["animal_id"].astype(str) == animal_id_part) & ts_strings.isin(selection_set)
@@ -8648,22 +9365,31 @@ def unflag_selected(n_clicks, selection, animal_key, processed_json, config_json
 # Callbacks — Tab 3: Modeling
 # ===========================================================================
 
-# Show the progress-bar wrapper only while a model run is in flight.
-# Visibility is purely clientside (no server round-trip): button click shows
-# it, and the value update that lands when run_modeling returns hides it.
+# Text-size picker → set the page's root font size (every rem-based size in
+# the app scales with it) and publish the scale for the Tab 2 charts. Runs on
+# page load too, so a size remembered in localStorage is applied right away.
 app.clientside_callback(
     """
-    function(date_min_iso) {
-        window._sliderDateMin = date_min_iso || null;
-        return window.dash_clientside.no_update;
+    function(px) {
+        var n = parseFloat(px);
+        // Out of range (incl. the retired "Original" 16) → Default.
+        if (!isFinite(n) || n < %s || n > 32) { n = %s; }
+        document.documentElement.style.fontSize = n + 'px';
+        var scale = Math.round((n / 16) * 1000) / 1000;
+        // Unchanged scale → no_update, so the charts don't redraw needlessly.
+        if (window._mcmTextScale === scale) { return window.dash_clientside.no_update; }
+        window._mcmTextScale = scale;
+        return scale;
     }
-    """,
-    Output("store-slider-date-min", "data", allow_duplicate=True),
-    Input("store-slider-date-min", "data"),
-    prevent_initial_call=True,
+    """ % (_TEXT_SIZE_DEFAULT, _TEXT_SIZE_DEFAULT),
+    Output("store-text-scale", "data"),
+    Input("text-size-select", "value"),
 )
 
 
+# Show the progress-bar wrapper only while a model run is in flight.
+# Visibility is purely clientside (no server round-trip): button click shows
+# it, and the value update that lands when run_modeling returns hides it.
 app.clientside_callback(
     """
     function(n_clicks, progress_value) {
@@ -9342,8 +10068,7 @@ def _run_modeling_impl(
 
     try:
         df = _json_to_df(processed_json, "processed")
-        if "timestamp" in df.columns:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        _ensure_datetime_ts(df)
         migtime = _json_to_df(migtime_json, "migtime")
         # Resident / Nomadic / Insufficient animal-years are out of the
         # analysis — drop them before ANY sequence/range/MigLines extraction.
@@ -9762,7 +10487,7 @@ def _run_modeling_impl(
                 "backgroundColor": "#2a2a2a",
                 "color": "#f0f0f0",
                 "border": "1px solid #444",
-                "fontSize": "12px",
+                "fontSize": "0.75rem",
                 "padding": "4px 8px",
             },
             style_header={"backgroundColor": "#1a1a1a", "fontWeight": "bold", "color": "#aef"},
@@ -9838,7 +10563,7 @@ def _model_results_table_from_results(results: dict) -> "tuple":
         style_table={"overflowX": "auto"},
         style_cell={
             "backgroundColor": "#2a2a2a", "color": "#f0f0f0",
-            "border": "1px solid #444", "fontSize": "12px", "padding": "4px 8px",
+            "border": "1px solid #444", "fontSize": "0.75rem", "padding": "4px 8px",
         },
         style_header={"backgroundColor": "#1a1a1a", "fontWeight": "bold", "color": "#aef"},
         style_data_conditional=[
@@ -11510,8 +12235,7 @@ def _build_map_layers(processed_json, active_layers):
 
     try:
         df = _json_to_df(processed_json, "processed")
-        if "timestamp" in df.columns:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        _ensure_datetime_ts(df)
 
         has_coords = "lon" in df.columns and "lat" in df.columns
         if not has_coords:
@@ -11836,8 +12560,7 @@ def handle_export(selected_clicks, all_clicks, bios_clicks, group_values, out_di
                     pass
             if sequences_dict and processed_json and migtime_json:
                 proc_df = _json_to_df(processed_json, "processed")
-                if "timestamp" in proc_df.columns:
-                    proc_df["timestamp"] = pd.to_datetime(proc_df["timestamp"], errors="coerce")
+                _ensure_datetime_ts(proc_df)
                 mig_df, _ = _drop_removed_animal_years(_json_to_df(migtime_json, "migtime"), class_store)
                 herd_id = "Herd"
                 bio_month, bio_day = 2, 1
@@ -11890,8 +12613,7 @@ def handle_export(selected_clicks, all_clicks, bios_clicks, group_values, out_di
             else:
                 try:
                     df = _json_to_df(processed_json, "processed")
-                    if "timestamp" in df.columns:
-                        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+                    _ensure_datetime_ts(df)
                     exported.append(_write_processing_report(df, out_path))
                 except Exception as e:
                     failures.append(f"processing_report.txt: {e}")

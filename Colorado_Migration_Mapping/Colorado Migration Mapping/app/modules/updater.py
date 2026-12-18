@@ -176,7 +176,13 @@ def check_for_update() -> dict:
             _set(state="available", message=what)
             _log(f"Latest is {sha[:8]}; installed is {local[:8] if local else 'unknown'}.")
     except Exception as exc:  # noqa: BLE001
-        _set(state="error", message=f"Could not reach the update server: {exc}")
+        _set(
+            state="error",
+            message=(
+                "You must be on the VPN to check for updates. "
+                f"Could not reach the update server: {exc}"
+            ),
+        )
         _log(f"Check failed: {exc}")
     return get_status()
 

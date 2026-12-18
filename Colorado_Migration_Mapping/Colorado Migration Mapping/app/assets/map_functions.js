@@ -110,18 +110,17 @@ window.dashExtensions.default = Object.assign({}, window.dashExtensions.default,
 });
 
 // ---------------------------------------------------------------------------
-// dcc.RangeSlider tooltip transform: render the slider value (an integer
-// day-offset from the bio-year start) as an actual date. Reads the bio-year
-// start from window._sliderDateMin, which a clientside callback in main.py
-// mirrors from dcc.Store(id="store-slider-date-min").
+// dcc.RangeSlider tooltip transform: render the slider value as an actual
+// date. Tab 2 sequence sliders use absolute day numbers (days since
+// 1970-01-01, see _SLIDER_EPOCH in main.py), so the value alone determines
+// the date — no separately-synced bio-year start that can go stale when the
+// user switches animal-years (that used to shift labels by a day after a
+// leap year). All math is in UTC so the browser's time zone can't shift it.
 // ---------------------------------------------------------------------------
 window.dccFunctions = window.dccFunctions || {};
 window.dccFunctions.dayToDate = function(value) {
-    var iso = window._sliderDateMin;
-    if (!iso || value == null || isNaN(value)) return String(value);
-    var base = new Date(iso);
-    if (isNaN(base.getTime())) return String(value);
-    var d = new Date(base.getTime() + Number(value) * 86400000);
+    if (value == null || isNaN(value)) return String(value);
+    var d = new Date(Number(value) * 86400000);
     var mm = String(d.getUTCMonth() + 1).padStart(2, '0');
     var dd = String(d.getUTCDate()).padStart(2, '0');
     return mm + '/' + dd;

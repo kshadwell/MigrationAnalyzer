@@ -1,3 +1,30 @@
+/* Root font size = the "Default" choice of the top-bar Text size picker
+   (_TEXT_SIZE_DEFAULT in main.py; 16px is the original look). Set here so the
+   page doesn't flash small text before the picker's callback runs; the picker
+   then overrides it with an inline style on <html>. */
+html {
+    font-size: 17px;
+}
+
+/* Top-bar Text size picker: muted dark grey so it doesn't stand out. */
+.form-select.text-size-select,
+.form-select.text-size-select:focus {
+    background-color: #2b2b2b;
+    /* Light grey chevron (Bootstrap's default is dark and vanishes here). */
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23b0b0b0' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+    color: #c8c8c8;
+    border: 1px solid #4a4a4a;
+    box-shadow: none;
+    cursor: pointer;
+}
+.form-select.text-size-select:hover {
+    border-color: #666;
+}
+.form-select.text-size-select option {
+    background-color: #2b2b2b;
+    color: #e0e0e0;
+}
+
 /* ============================================================
    Colorblind-safe high-contrast text overrides for dark theme.
    The default Bootstrap CYBORG colors (text-info, text-muted, etc.)

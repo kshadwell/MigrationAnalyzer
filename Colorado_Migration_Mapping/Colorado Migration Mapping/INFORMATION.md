@@ -285,6 +285,146 @@ These are the in-flight tasks mirrored from the session task list.
 - **Slow working directory selection.** Selecting a working directory takes a very long time to finish updating. Investigate whether this is a machine/network issue or an app bottleneck (e.g., scanning large directories, loading cached data). (2026-10-21: one bottleneck fixed — choosing a working directory auto-loads its newest ModelInputs file, and the shapefile preview was reading the whole file to show 200 rows: 8.2 s → 0.1 s on a 418k-row test shapefile. Re-check whether it still feels slow.)
 
 
+### 2026-12-17 — Updater: VPN hint on a failed update check
+
+When Check for Updates can't reach the update server, the red message in the update window now starts with "You must be on the VPN to check for updates." followed by the existing "Could not reach the update server: <error>" (`check_for_update` in `modules/updater.py`).
+
+**Files touched.** `app/modules/updater.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Tab 2: block overlapping migrations; warn on duplicate sequence names
+
+**Why.** Nothing stopped two migrations for the same animal-year from overlapping. `extract_sequences` selects each slot's fixes independently, so fixes in an overlap were modeled in both sequences. On the map and charts the higher-numbered slot's colour silently won. Duplicate sequence names were also unchecked. `extract_sequences` stores results as `results[seq_name]`, so a later slot with the same name replaced the earlier one and that slot was dropped from modeling without notice.
+
+**What changed.**
+- `_find_seq_overlaps(row, n_seqs)` returns overlapping slot pairs within the first `n_seqs` (visible) slots, ignoring empty ones. Windows that only touch (one ends the day the next starts) are allowed, since an end date is midnight at the start of that day.
+- Nothing is shown while the user drags sliders. The check only runs when the user tries to leave the animal-year. `_guard_leave_animal` builds the overlap list (pair, number of days, date range) and, if there is one, opens the `seq-overlap-modal` dialog via `dash.set_props` and blocks the move. It's called from three places:
+  - `navigate_animals` (Prev/Next): returns no_update, so the user stays put.
+  - `guard_animal_change` (dropdown): snaps the dropdown back to `store-current-animal`. It only enforces this while that animal-year is still in the dropdown, so a reprocess or WRR change that replaces the list isn't blocked.
+  - `guard_tab_change` (leaving Tab 2): switches `main-tabs` back to `tab-2` using `store-current-tab`.
+- "OK, I'll fix it" closes the dialog via a small server callback (`close_seq_overlap_modal`). It was first a clientside callback, but inline clientside functions are only registered on a full page load, so after a debug hot-reload it failed with "dc[namespace][function_name] is not a function".
+- An earlier version of this change showed a permanent alert and disabled the navigation and tabs while any overlap existed. That was replaced because it kept appearing while the user was still setting the sliders.
+- `check_seq_name_duplicates` shows a yellow warning under the Sequence Names inputs (`seq-name-warning`) when two visible slots share a name. Blank slots count as their `mig{n}` default, and the comparison is case-insensitive and trimmed. Example: "Each sequence must have a unique name. "Spring" is used for Seq 1 and Seq 3." This is a warning only and doesn't block anything.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Text size picker in the top bar (accessibility)
+
+**Why.** Text across the app was small. Browser zoom (110–125%) scales the whole layout with it, so fixed-width panels stayed proportionally the same and text got cut off. Also, many users don't know browser zoom exists.
+
+**What changed.**
+- A "Text size" select in the navbar (`text-size-select`) offers Default (17px root, slightly bigger than the original 16px), +1 (18px), +2 (19px), +3 (20px), +4 (21px), +5 (22px) and +6 (23px). Its value is remembered per browser via `persistence_type="local"`. A remembered value below Default falls back to Default.
+- It's styled muted dark grey (`.text-size-select` in `style.css`, with a light chevron) so it doesn't stand out in the navbar.
+- A clientside callback sets `<html>` `font-size` to the chosen px. Nearly every text size in the app is in `rem`, so all of it scales from that one value, while fixed px widths (sidebars, map, charts) don't change, so text wraps instead of being clipped. The callback also writes the scale (px / 16) to `store-text-scale`.
+- `style.css` sets `html { font-size: 17px; }` so the Default size applies before the callback runs, with no flash of small text.
+- `render_seq_panels` takes `store-text-scale` as an Input. It sets the four Tab 2 charts' `layout.font.size` to 12 × scale, which drives titles, axis labels, ticks, legend and band labels, and grows the l/t/b margins by the same factor.
+- The Tab 2 "Seq N" labels next to the Sequence Names boxes had a fixed `55px` width, so at +5/+6 the text ran into the box. They now use `minWidth: 4.2em` (scales with the label's own text), `nowrap` and a `0.6em` right padding.
+- The navbar bug-report icon height changed from a fixed `22px` to `1.5rem` (about 25px at Default), so it grows with the picker.
+- The three DataTables that used a fixed `12px` (Tab 1 preview, the two Tab 3 results tables) now use `0.75rem`.
+- Not affected: the Tab 2 MapLibre map. It's a separate page in an iframe, so its popups and legend keep their own sizes.
+
+**Files touched.** `app/main.py`, `app/assets/style.css`, `INFORMATION.md`.
+
+### 2026-12-17 — Import Migtime (Tab 1) restores classifications too
+
+**What changed.**
+- `_parse_external_migtime` carries a `classification` column through when the file has one (lower-cased).
+- `import_migtime` now also outputs `store-animal-classification`. For the animal-years in the file it sets the classification, or clears it for `unclassified`/blank, keeping the rest of the store. It then saves to `animal_classifications.json`.
+- Files without a classification column (e.g. WMI Migration Mapper) leave the store untouched.
+- Imported notes now have the export-appended road/highway phrase stripped, matching Load Previous Table.
+- The status message reports how many animal-years got a classification.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Resident / Nomadic / Insufficient animal-years stay in the migtime export
+
+**Why.** These animal-years were removed from the exported migtime CSV and only archived in `RemovedPoints/AnimalYearsRemoved.csv`. A shared migtime table was therefore incomplete: their classifications and notes didn't travel with it.
+
+**What changed.**
+- `_build_migtime_export_df` still computes `removed_keys` with `_drop_removed_animal_years`, but no longer drops those rows from the export. They're exported with their `classification` (resident / nomadic / insufficient) and notes.
+- They're still left out of the models. Every analysis path (`_run_modeling_impl`, MigLines rebuild, re-export) calls `_drop_removed_animal_years` on the in-app table with the classification store. Load Previous Table restores that store from the `classification` column (see the entry below), so a reloaded table also keeps them out.
+- AnimalYearsRemoved.csv, the in-place `classification` stamp on processed data, and Problems_Morts_Removed are unchanged.
+- The Tab 2 note under the classification radios was updated to match.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Fixed: Load Previous Table didn't bring back notes / classifications
+
+**Reported:** one person exports a migtime table, another loads it in a new project on their machine, and the Notes boxes are empty.
+
+**Cause.** Export writes the Notes box text into the table's `notes` column and the radio into `classification`. The app itself keeps them in `store-animal-notes` / `store-animal-classification` (browser localStorage) and the project's `animal_notes.json` / `animal_classifications.json`, keyed by `id_bio_year`. `load_previous_migtime` restored dates, sequence names and the WRR date, but never read those two columns. Because export rebuilds `notes` from the store, re-exporting that table also wrote empty notes.
+
+**Fix.** `load_previous_migtime` now also outputs both stores:
+- `_notes_and_classes_from_table` reads `notes` (with the auto-appended road/highway phrase stripped, since it's recomputed on export) and `classification` (`unclassified` = none).
+- The loaded table's values replace the stored ones for the animal-years it contains.
+- Resident / Nomadic / Insufficient animal-years aren't in the migtime export. If `AnimalYearsRemoved.csv` is in the same folder as the table, or in `../RemovedPoints/`, it fills in animal-years that don't already have a classification or note.
+- Both are saved to the project's json files. The load message says how many were restored.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Fixed: intermittent `IndexError: tuple index out of range` after Process Data
+
+**Reported:** after Process Data the server printed a traceback from `update_seq_map` → `_build_animal_map_entry` → `grp["problem"]` → pandas `managers.py` `IndexError: tuple index out of range`.
+
+**Cause.** The processed df is one shared object in `_DF_CACHE`, and Dash runs callbacks on several threads. When Process Data finishes, the Tab 2 animal dropdown gets a value, and `build_migtime_store`, `render_seq_panels` and `update_seq_map` all fire at once. The first two call `_seq_working_df`, which rewrote `timestamp`, `bio_year` and `id_bio_year` on the shared df on every call. `update_seq_map` copied that df at the same time. A copy taken partway through a column write has inconsistent internal block indexes, and it fails later when a column is read. That's why it happened only sometimes, and why large datasets made it more likely: the writes take longer, so the window for a collision is bigger.
+
+**Fix.**
+- New `_PROCESSED_DF_LOCK` (RLock) and `_ensure_datetime_ts(df)`, which converts `timestamp` only if it isn't already datetime, under the lock.
+- `_seq_working_df` does its in-place work under the lock, and only when the WRR date differs from the one it last derived for (`df.attrs["seq_wrr"]`). After the first call, Tab 2 callbacks no longer write to the shared df.
+- `_df_to_json` (for a new processed df object) and the parquet rehydrate path clear `seq_wrr`, because attrs survive `copy()` and parquet.
+- `update_seq_map` takes its copy under the lock.
+- The other `df["timestamp"] = pd.to_datetime(...)` writes on the shared df (flag edits, Tab 3 model inputs, map export, re-export, processing report) now call `_ensure_datetime_ts`.
+
+Tested with a 200k-row synthetic df: animal-year keys are correct, a repeat call doesn't rewrite columns, and 3 writer threads flipping the WRR date alongside 3 copy/read threads raised no errors.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Migtime auto-export is now opt-in, with a user-set interval
+
+**Why.** `migtime-autosave-interval` wrote a new `migtime_<stamp>.csv` every 3 minutes whenever the table had changed, on any tab. Users ended up with a lot of files in `Migtime_Exports` and got confused.
+
+**What changed.**
+- The interval now starts `disabled=True`, so nothing is auto-exported by default.
+- After the first successful manual export in a session, `export_migtime` shows a "▸ Auto-export options" link under the Export button (`dash.set_props` on `migtime-autoexport-wrap`).
+- The link opens a checkbox, off by default: "Do you want the app to automatically export migtime tables while you are working in tab 2? (Default: No)".
+- Checking it shows "Specify auto-export interval time:" with minute and second boxes (default 5 min 0 sec, minimum 5 sec). `configure_migtime_autoexport` sets the interval's `disabled` and `interval` from them.
+- `autosave_migtime_periodic` now only writes while `main-tabs.active_tab == "tab-2"`, still only when the table's rev changed. A manual export records its rev so the next tick doesn't write a duplicate.
+- The setting isn't saved, so it resets to off when the page reloads.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Import Migtime: Animal-ID column defaults to the Tab 1 ID column
+
+**Why.** The importer's Animal-ID dropdown preferred the WMI `newUid`, then `animal_id`/`uid`/`aid`/`id`. Tab 1's ID dropdown defaults to the Wildlife Tracker `TrakAID`/`animalTrackerId`. A file carrying Wildlife Tracker columns could therefore be keyed on a different ID than the GPS data, and its sequences wouldn't match.
+
+**What changed.** `_sniff_migtime_columns(raw, preferred_id_col)` tries these in order:
+1. The animal-ID column chosen in Tab 1 (`store-config` → `animal_id_col`), under either its Wildlife Tracker or renamed spelling (`TrakAID` ↔ `animalTrackerId`, `LoclAID` ↔ `animalIdLocal`).
+2. Tab 1's default order: `TrakAID`, `animalTrackerId`, `LoclAID`, `animalIdLocal`.
+3. `animal_id` (our own exports).
+4. `newUid` (WMI Migration Mapper).
+5. The old fallbacks.
+
+`handle_migtime_upload` reads `store-config` as a new State. The user can still pick any column.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Tab 2: Load Previous Table lets the user choose the file
+
+**Why.** Load Previous Table always loaded the newest `migtime_*.csv` in `Migtime_Exports`, with no way to pick an older save (e.g. to go back before a bad edit; autosaves every 3 minutes make the newest file a moving target).
+
+**What changed.** The button now opens a Windows "Open" dialog (`_pick_file_native`, a WinForms `OpenFileDialog` run through PowerShell, the same way `_pick_directory_native` works because the bundled Python has no tkinter). It always opens in `<workdir>/ModelOutputs/Migtime_Exports` and creates that folder if it doesn't exist yet. The newest table is pre-selected, so clicking Open does what the button used to do. Files from other folders can be chosen too. Cancel leaves the current table untouched. Still requires a working directory. Everything after reading the CSV (WRR date restore, `seq_map` renames) is unchanged. The ⓘ text was updated.
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
+### 2026-12-17 — Fixed: Tab 2 slider date labels one day off from the saved dates
+
+**Reported:** a slider's tooltips read e.g. 06/13–07/05, but the Start/End boxes and the exported migtime table said 06/14–07/06. Users set the slider to the date they wanted and got the day after.
+
+**Cause.** Slider values were day offsets from the bio-year start. The server turned them into dates with the right bio-year. The tooltip (`dayToDate` in `map_functions.js`) used `window._sliderDateMin`, a copy of the bio-year start that a clientside callback was meant to update from `store-slider-date-min`. That copy could be from an earlier animal-year. The cards also rendered in the same response that changed the store, so their tooltips used the old value. With a 2024 base (leap year, so it has Feb 29), every date after February showed one day early. Example: Feb 1 2024 + 133 days = Jun 13, while Feb 1 2026 + 133 days = Jun 14. The boxes and the export were right. The labels were wrong.
+
+**Fix.** Slider values are now absolute day numbers (days since 1970-01-01, `_SLIDER_EPOCH` in `main.py`). `min`/`max`/marks/values are offset by the bio-year start's day number. `dayToDate` turns the value into a date with UTC math and needs no other state. `slider_to_dates` and `slider_to_migtime` use `_slider_day_to_iso`. The per-slot clear collapses the slider to `[min, min]` instead of `[0, 0]`. `store-slider-date-min` and its clientside mirror callback were removed.
+
+**Files touched.** `app/main.py`, `app/assets/map_functions.js`, `INFORMATION.md`.
+
 ### 2026-10-22 — Fixed: Tab 2 sequence box slow to appear after Process Data
 
 **Reported:** after Process Data, going to Tab 2 the Sequence Date Ranges box took a while to load, so sequences couldn't be entered yet.
