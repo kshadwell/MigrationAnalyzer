@@ -1771,6 +1771,23 @@ _FEEDBACK_FORM_ENTRIES = {   # question -> "entry.<number>"
     "details": "entry.960286450",
 }
 _FEEDBACK_FALLBACK_EMAIL = "keana.shadwell@gmail.com"
+# Google Sheet that bug reports / recommendations are also logged to (linked
+# from the feedback dialog's footnote).
+_FEEDBACK_SHEET_URL = (
+    "https://docs.google.com/spreadsheets/d/"
+    "1QnW1XbRLTrKPnb8roiFxqHolA3URlfS7yV1QucnqQbM/edit?usp=sharing"
+)
+# Bug-report description label: bold title + a smaller, non-bold hint. Shared
+# by the layout and update_feedback_form (which swaps the label for
+# Recommendations), so switching back to Bug keeps the hint.
+_FEEDBACK_ISSUE_LABEL = [
+    "Describe the issue",
+    html.Span(
+        "In as much detail as possible!",
+        style={"fontWeight": "normal", "fontStyle": "italic", "fontSize": "0.85em",
+               "color": "#B0B0B0", "marginLeft": "0.6em"},
+    ),
+]
 
 _TAB_LABELS = {
     "tab-1": "1 · Data Import & Cleaning",
@@ -1844,15 +1861,25 @@ feedback_modal = dbc.Modal(
                     id="feedback-tab-section",
                     className="mb-3",
                 ),
-                dbc.Label("Describe the issue", id="feedback-description-label",
+                dbc.Label(_FEEDBACK_ISSUE_LABEL, id="feedback-description-label",
                           style={"fontSize": "0.85rem", "fontWeight": "bold"}),
                 dbc.Textarea(
                     id="feedback-description",
                     style={"height": "220px", "fontSize": "0.85rem"},
                 ),
                 html.Small(
-                    f"Once submitted, an email will be sent to {_FEEDBACK_FALLBACK_EMAIL} "
-                    "with your responses.",
+                    [
+                        f"Once submitted, an email will be sent to {_FEEDBACK_FALLBACK_EMAIL} "
+                        "with your responses, and will be added to this ",
+                        html.A(
+                            "sheet",
+                            href=_FEEDBACK_SHEET_URL,
+                            target="_blank",
+                            rel="noopener noreferrer",
+                            style={"color": "#7ecfff"},
+                        ),
+                        ".",
+                    ],
                     className="text-muted d-block mt-2",
                     style={"fontSize": "0.75rem"},
                 ),
@@ -4524,7 +4551,7 @@ def update_feedback_form(fb_type, tab):
     if fb_type == "Recommendation":
         return {"display": "none"}, {"display": "none"}, "Describe your recommendation:"
     other_style = {} if tab == "Other" else {"display": "none"}
-    return {}, other_style, "Describe the issue"
+    return {}, other_style, _FEEDBACK_ISSUE_LABEL
 
 
 def _feedback_mailto(subject: str, body: str) -> str:

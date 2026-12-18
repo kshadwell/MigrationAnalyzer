@@ -285,6 +285,14 @@ These are the in-flight tasks mirrored from the session task list.
 - **Slow working directory selection.** Selecting a working directory takes a very long time to finish updating. Investigate whether this is a machine/network issue or an app bottleneck (e.g., scanning large directories, loading cached data). (2026-10-21: one bottleneck fixed — choosing a working directory auto-loads its newest ModelInputs file, and the shapefile preview was reading the whole file to show 200 rows: 8.2 s → 0.1 s on a 418k-row test shapefile. Re-check whether it still feels slow.)
 
 
+### 2026-12-17 — Feedback dialog links the feedback Google Sheet
+
+The footnote in the Report a bug dialog now reads "Once submitted, an email will be sent to … with your responses, and will be added to this sheet." "sheet" is a link (opens in a new tab) to `_FEEDBACK_SHEET_URL`.
+
+The Bug "Describe the issue" label is followed, after a small gap, by a smaller, non-bold, italic grey hint, "In as much detail as possible!" (`_FEEDBACK_ISSUE_LABEL`, used by the layout and by `update_feedback_form`, so it comes back when switching from Recommendation to Bug).
+
+**Files touched.** `app/main.py`, `INFORMATION.md`.
+
 ### 2026-12-17 — Updater: VPN hint on a failed update check
 
 When Check for Updates can't reach the update server, the red message in the update window now starts with "You must be on the VPN to check for updates." followed by the existing "Could not reach the update server: <error>" (`check_for_update` in `modules/updater.py`).
